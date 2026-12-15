@@ -1,5 +1,5 @@
 # Sustainable You 🌿🐸
-[link](https://harikrishnan-web.github.io/The-Sustainable-You/)
+**Deployment:** Set up the Vercel server deployment described below before replacing the existing GitHub Pages site.
 **Sustainable You** is an interactive, mobile-responsive web application designed to help users track and improve their daily environmental habits. By gamifying eco-friendly choices, users can log daily activities, calculate their carbon footprint, reduce food and water waste, and compete on a live global leaderboard—all while advancing the **United Nations Sustainable Development Goals (SDGs)**.
 
 ---
@@ -35,15 +35,39 @@ Sustainable You breaks down sustainability into actionable, everyday habits mapp
 ## 🛠️ Tech Stack
 
 * **Frontend:** Plain HTML5, CSS3 (Mobile-first responsive design with dark mode support), Custom Vanilla JavaScript (ES6+).
-* **Backend & Authentication:** Firebase Web SDK (v10 / v13 compatibility) providing Firebase Auth (Email/Password) and Cloud Firestore.
-* **Hosting:** GitHub Pages / Static Web Hosting.
+* **Backend & Authentication:** A Node.js server function calls Firebase Authentication and Cloud Firestore on each authenticated user's behalf. The browser never receives the Firebase API key.
+* **Hosting:** Vercel (static frontend and same-origin server function).
 
 ---
 
-## 🔒 Security & Privacy
+## 🔒 Private backend deployment
 
-This public repository contains only public client-side configuration code. API security is enforced via cloud protections:
-* **HTTP Referrer Restrictions:** Google Cloud API key restricted strictly to authorized website domains.
-* **Firestore Security Rules:** Server-level authentication checks preventing unauthorized reading or overwriting of user documents.
+This branch replaces all Firebase client SDK calls with a same-origin POST endpoint. The API key and session encryption secret are server-only environment variables, never committed, injected into HTML, or returned to browser JavaScript. Existing Firebase user accounts and document paths are preserved. Login sessions are now encrypted, HttpOnly cookies, so users must sign in again on the new domain.
 
----
+### 1. Prepare the Firebase/Google Cloud project
+
+- Keep the existing Firebase project ID and email/password sign-in enabled.
+- Create a **new**, dedicated API key in Google Cloud Console → APIs & Services → Credentials. Restrict its allowed APIs to Identity Toolkit API and Secure Token Service (Firebase Authentication). Verify these restrictions against the Firebase Console and successful staging sign-ins, including token refresh. Do not reuse the old browser-restricted key for this server.
+- Review existing Firestore Security Rules: authenticated users should be permitted to read/write only their own `users/{uid}` and own `board/{uid}` document; authenticated leaderboard queries must be permitted under `board`. This server uses user ID tokens, not admin credentials, so Firestore rules still apply. Do not replace your rules without testing.
+- Do not delete the old key yet if the current GitHub Pages site is still serving users.
+
+### 2. Deploy to Vercel
+
+- Import this GitHub repository into Vercel as a new project; deploy the private backend branch first for testing.
+- Configure the project as Other (no frontend framework); the committed Vercel settings build only the static HTML into `public/` and deploy `api/backend.js` as a Node function.
+- In Vercel Project Settings → Environment Variables, set:
+  - `FIREBASE_API_KEY`: the new dedicated key (mark sensitive).
+  - `FIREBASE_PROJECT_ID`: `the-sustainable-you`.
+  - `SESSION_SECRET`: a newly generated 32-byte random secret encoded as 64 hexadecimal characters (mark sensitive); generate locally with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`.
+- Add variables to the environments you deploy to, then redeploy. Never share either secret in a commit, build log, browser variable, screenshot, or chat.
+- Test account creation, existing login, cross-device sync, ranking, refresh and logout. Configure Vercel Firewall rate limiting for POST requests to `/api/backend`, especially before allowing unrestricted signups; monitor Firebase quotas and billing. The backend validates inputs and enforces same-origin requests but does not implement distributed rate limiting.
+
+### 3. Final cutover
+
+Once the new Vercel site works, update the production branch/deployment, disable or replace the old GitHub Pages deployment, and revoke the old key in Google Cloud Console. Git history and existing clones may still contain the old key, so revocation is essential; rewriting history cannot erase copies already made. Do not rotate the new server key into the Git repository. The old key is not required by this branch.
+
+### Local verification
+
+Run `npm test` for mocked security and API tests, and `npm run build` to produce the public HTML. To test live Firebase locally, configure the environment variables in a local ignored .env file and use `vercel dev` (install the Vercel CLI if needed). The mock tests do not contact Firebase and cannot verify live Firestore rules or Google Cloud API restrictions.
+
+**Note:** Firebase keys intended for client-only Firebase usage are normally public project identifiers. This backend takes the extra step of removing the key from the client entirely. Protect private data with database rules, credentials, and quota limits in addition to key privacy. The leaderboard score is derived from submitted activity records but this is not a fully anti-cheat system.

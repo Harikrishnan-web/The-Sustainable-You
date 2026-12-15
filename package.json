@@ -1,0 +1,12 @@
+{
+  "name": "the-sustainable-you",
+  "private": true,
+  "version": "1.0.0",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "build": "node scripts/build.cjs",
+    "test": "node --test test/*.test.cjs"
+  }
+}

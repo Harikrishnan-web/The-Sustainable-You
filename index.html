@@ -434,33 +434,6 @@
   <div id="app"></div>
   <div id="toast"></div>
 
-  <!-- Firebase Compatibility Libraries -->
-  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-
-  <!-- FIREBASE ES MODULE CONFIGURATION -->
-  <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/13.0.0/firebase-app.js";
-    import { getAnalytics } from "https://www.gstatic.com/firebasejs/13.0.0/firebase-analytics.js";
-
-    const firebaseConfig = {
-      apiKey: "AIzaSyC8mB015N_UGUBiVokx8K3KNvHMr5ADW4o",
-      authDomain: "the-sustainable-you.firebaseapp.com",
-      projectId: "the-sustainable-you",
-      storageBucket: "the-sustainable-you.firebasestorage.app",
-      messagingSenderId: "243575624436",
-      appId: "1:243575624436:web:3f1b17a0d31b3aeb2184a1",
-      measurementId: "G-CMN9Y3Y99R"
-    };
-
-    const app = initializeApp(firebaseConfig);
-    const analytics = getAnalytics(app);
-
-    window.FIREBASE_CONFIG = firebaseConfig;
-    window.dispatchEvent(new Event('firebase-ready'));
-  </script>
-
   <!-- MAIN APPLICATION CODE -->
   <script>
     const $ = s => document.querySelector(s);
@@ -478,55 +451,78 @@
     let sel = T();
     let cm = { y: new Date().getFullYear(), m: new Date().getMonth() };
 
-    let auth, db, st = null;
+    let st = null;
+    let syncQueue = Promise.resolve();
 
-    function initFirebaseApp() {
-      firebase.initializeApp(window.FIREBASE_CONFIG);
-      auth = firebase.auth();
-      db = firebase.firestore();
-
-      auth.onAuthStateChanged(async u => {
-        if (!u) {
-          me = null;
-          D = null;
-          return authView();
-        }
-        me = u.uid;
-        try {
-          const sn = await db.collection('users').doc(me).get();
-          D = sn.exists ? sn.data() : {
-            name: pendingName || u.email.split('@')[0],
-            f: [], fl: [], w: {}, m: {}, g: [],
-            joined: T(), score: 0
-          };
-          ['f', 'fl', 'g'].forEach(k => D[k] = D[k] || []);
-          ['w', 'm'].forEach(k => D[k] = D[k] || {});
-          if (!sn.exists) save();
-          page = 'home';
-          render();
-        } catch (e) {
-          authView();
-          $('#er').textContent = 'Database error: ' + e.code + ' (check Firestore rules)';
-        }
-      });
+    async function backend(action, payload = {}) {
+      let response;
+      try {
+        response = await fetch('/api/backend', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, ...payload })
+        });
+      } catch {
+        throw Object.assign(new Error('No internet connection'), { code: 'network-error' });
+      }
+      let result;
+      try { result = await response.json(); }
+      catch { throw Object.assign(new Error('Backend unavailable'), { code: 'backend-unavailable' }); }
+      if (!response.ok) throw Object.assign(new Error(result.error || 'Request failed'), { code: result.error });
+      return result;
     }
 
-    if (window.FIREBASE_CONFIG) {
-      initFirebaseApp();
-    } else {
-      window.addEventListener('firebase-ready', initFirebaseApp);
+    async function initAccount(account) {
+      me = account.uid;
+      const expected = me;
+      try {
+        const { profile } = await backend('profile');
+        if (me !== expected) return;
+        D = profile || {
+          name: pendingName || account.username, f: [], fl: [], w: {}, m: {}, g: [],
+          joined: T(), score: 0
+        };
+        ['f', 'fl', 'g'].forEach(k => D[k] = Array.isArray(D[k]) ? D[k] : []);
+        ['w', 'm'].forEach(k => D[k] = D[k] || {});
+        pendingName = null;
+        if (!profile) save();
+        page = 'home';
+        render();
+      } catch (e) {
+        me = null; D = null;
+        authView();
+        $('#er').textContent = 'Could not load account: ' + e.code;
+      }
+    }
+
+    async function restoreSession() {
+      try {
+        const result = await backend('session');
+        if (result.account) await initAccount(result.account);
+        else authView();
+      } catch (e) {
+        authView();
+        $('#er').textContent = 'Could not connect to server: ' + e.code;
+      }
     }
 
     const U = () => D;
-    const save = () => {
+    function queueSave() {
       if (!D || !me) return;
+      const expected = me;
+      D.score = calc(D).t;
+      const profile = JSON.parse(JSON.stringify(D));
+      syncQueue = syncQueue.catch(() => {}).then(async () => {
+        if (me !== expected) return;
+        try { await backend('save', { profile }); }
+        catch (e) { toast('Sync failed: ' + e.code); throw e; }
+      });
+      // Suppress unhandled rejections; logout still observes a failed save.
+      syncQueue.catch(() => {});
+    }
+    const save = () => {
       clearTimeout(st);
-      st = setTimeout(() => {
-        const sc = calc(D).t;
-        D.score = sc;
-        db.collection('users').doc(me).set(D).catch(e => toast('Sync failed: ' + e.code));
-        db.collection('board').doc(me).set({ name: D.name, score: sc }).catch(() => {});
-      }, 300);
+      st = setTimeout(() => { st = null; queueSave(); }, 300);
     };
 
     function toast(m) {
@@ -636,18 +632,10 @@
       return { t: Math.max(0, t), s, days, streak: n };
     }
 
-    async function myRank() {
-      const r = await db.collection('board').where('score', '>', calc(D).t).limit(1000).get();
-      return r.size + 1;
-    }
-
     async function loadRank() {
       const el = $('#rk');
       try {
-        const [top, pos] = await Promise.all([
-          db.collection('board').orderBy('score', 'desc').limit(10).get(),
-          myRank()
-        ]);
+        const { top, position: pos } = await backend('leaderboard', { score: calc(D).t });
         const med = ['🥇', '🥈', '🥉'];
         const row = (n, sc, i, m) => 
           `<div class="row" style="${m ? 'background:var(--y);color:#1c4a2b;border-radius:12px;padding:7px' : ''}">
@@ -657,7 +645,7 @@
 
         if (!$('#rk')) return;
         el.innerHTML = `<h3>You are #${pos}</h3>` + 
-          top.docs.map((d, i) => row(d.data().name, d.data().score, i, d.id == me)).join('') + 
+          top.map((d, i) => row(d.name, d.score, i, d.id === me)).join('') + 
           (pos > 10 ? '<div class="row">⋯</div>' + row(D.name, calc(D).t, pos - 1, 1) : '');
       } catch (e) {
         if (el) el.textContent = 'Could not load leaderboard: ' + e.code;
@@ -695,31 +683,40 @@
         </div>`;
     }
 
-    function doAuth() {
+    async function doAuth() {
       const n = $('#un').value.trim();
       const p = $('#pw').value;
-      const er = m => $('#er').textContent = m;
-
+      const er = m => { if ($('#er')) $('#er').textContent = m; };
       if (!/^[A-Za-z0-9_]{2,16}$/.test(n)) return er('Username: 2-16 letters, numbers or _');
       if (p.length < 6) return er('Password needs 6+ characters');
-
-      const em = n.toLowerCase() + '@sustainableyou.app';
+      const button = $('#app button[onclick="doAuth()"]');
+      if (button) button.disabled = true;
       er('Please wait…');
-
-      (mode == 'up' 
-        ? (pendingName = n, auth.createUserWithEmailAndPassword(em, p)) 
-        : auth.signInWithEmailAndPassword(em, p)
-      ).catch(e => er({
-        'auth/email-already-in-use': 'Username taken',
-        'auth/invalid-credential': 'Wrong username or password',
-        'auth/wrong-password': 'Wrong username or password',
-        'auth/user-not-found': 'Wrong username or password',
-        'auth/network-request-failed': 'No internet connection'
-      }[e.code] || e.code + ' (check Firebase setup)'));
+      try {
+        pendingName = mode === 'up' ? n : null;
+        const { account } = await backend(mode === 'up' ? 'signup' : 'login', { username: n, password: p });
+        await initAccount(account);
+      } catch (e) {
+        pendingName = null;
+        er({
+          'username-taken': 'Username taken',
+          'invalid-credentials': 'Wrong username or password',
+          'network-error': 'No internet connection',
+          'rate-limited': 'Too many attempts. Try again later.'
+        }[e.code] || e.code || 'Login failed');
+      } finally { if (button) button.disabled = false; }
     }
 
-    function logout() {
-      auth.signOut();
+    async function logout() {
+      try {
+        if (st) { clearTimeout(st); st = null; queueSave(); }
+        try { await syncQueue; } catch { queueSave(); await syncQueue; }
+        await backend('logout');
+        me = null; D = null; pendingName = null;
+        authView();
+      } catch (e) {
+        toast('Could not log out or save progress. Please retry.');
+      }
     }
 
     const NAV = [
@@ -849,8 +846,8 @@
                   <span>${E(i.n)}${E(i.q || '')}</span>
                   <span class="tag ${d < 0 ? 'x' : d <= 2 ? 'o' : ''}">${d < 0 ? 'Expired ' + -d + 'd ago' : d == 0 ? 'Today!' : d + ' days left'}</span>
                   <span>
-                    <button class="btn" onclick="eatF(${i.id})">😋 Eaten</button>
-                    <button class="btn r" onclick="tossF(${i.id})">🗑️ Toss</button>
+                    <button class="btn" onclick="eatF(${Number(i.id)})">😋 Eaten</button>
+                    <button class="btn r" onclick="tossF(${Number(i.id)})">🗑️ Toss</button>
                   </span>
                 </div>`;
             }).join('') : '<p>Empty fridge! Add items above.</p>'}
@@ -947,7 +944,7 @@
           </div>
           <div class="card" style="margin-top:14px">
             <h3>Today's meals (SDG 13)</h3>
-            ${ms.length ? ms.map((m, i) => `<div class="row">${m.t}:${m.items.join(' ')} <span class="tag ${m.co <= 1.5 ? '' : m.co <= 3 ? 'o' : 'x'}">${m.co} kg</span><button class="btn r" onclick="delM(${i})">✖</button></div>`).join('') : '<p>No meals logged yet.</p>'}
+            ${ms.length ? ms.map((m, i) => `<div class="row">${E(m.t)}:${E(m.items.join(' '))} <span class="tag ${m.co <= 1.5 ? '' : m.co <= 3 ? 'o' : 'x'}">${m.co} kg</span><button class="btn r" onclick="delM(${i})">✖</button></div>`).join('') : '<p>No meals logged yet.</p>'}
           </div>`;
       },
 
@@ -1003,7 +1000,7 @@
             <h3>${sel}</h3>
             ${w.length + m.length + fl.length + g.length ? '' : '<p>No habits logged this day.</p>'}
             ${w.length ? `<div class="row">💧 Water <b>${w.reduce((x, y) => x + y.l, 0).toFixed(1)} L</b> (${w.length} entries)</div>` : ''}
-            ${m.map(x => `<div class="row">🍽️ ${x.t} ${x.items.join('')} <b>${x.co} kg</b></div>`).join('')}
+            ${m.map(x => `<div class="row">🍽️ ${E(x.t)} ${E(x.items.join(''))} <b>${x.co} kg</b></div>`).join('')}
             ${fl.map(x => `<div class="row">🧊 ${{ u: 'Ate', r: 'Rescued', w: 'Wasted' }[x.k]}${E(x.n)}</div>`).join('')}
             ${g.map(x => `<div class="row">🌊 Game score <b>${x.s}</b></div>`).join('')}
           </div>`;
@@ -1289,6 +1286,7 @@
     }
 
     $('#app').innerHTML = '<p class="big" style="text-align:center;margin-top:20vh">🐸 Loading…</p>';
+    restoreSession();
   </script>
 </body>
 </html>
